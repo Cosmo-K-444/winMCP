@@ -1,0 +1,9 @@
+# winMCP / MacMCP — Windows + macOS
+# tkinter ships with Python on Windows and with python.org / Homebrew
+# Python on macOS (macOS system Python 3 may not include it — use
+# python.org or `brew install python-tk@3.12` if tkinter is missing).
+pystray>=0.19
+Pillow>=10.0
+# PyInstaller is only needed to build the exe / .app — install it
+# separately on the build machine, it is not a runtime dependency:
+#   pip install pyinstaller
