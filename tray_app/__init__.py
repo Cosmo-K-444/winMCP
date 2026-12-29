@@ -7,4 +7,4 @@ The Windows-MCP Funnel module (v1.3.0, Windows only) is manual
 start only with no exception.
 """
 
-__version__ = "1.3.1"
+__version__ = "1.3.4"

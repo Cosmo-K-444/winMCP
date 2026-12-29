@@ -386,6 +386,12 @@ class FunnelControllerCase(unittest.TestCase):
             popen=lambda cmd, **kw: self.proxy_proc,
             binary_path=binary,
             data_path=Path(tmp.name) / "funnel-auth")
+        p = mock.patch.object(
+            funnel, "stop_external_listener",
+            return_value=(True, "stopped external listener"))
+        p.start()
+        self.addCleanup(p.stop)
+        self.stop_external = p
         # Inject the fake backend by patching ServerController.
         backend = self.backend
         p = mock.patch.object(funnel, "ServerController",
@@ -691,7 +697,7 @@ class TestFunnelSettingsSection(unittest.TestCase):
             for text in labels[funnel_at:]:
                 # The autostart note and version label follow all
                 # module sections; they are not Funnel section text.
-                if text.startswith("Autostart starts") or " 1.3.1" in text:
+                if text.startswith("Autostart starts") or " 1.3.4" in text:
                     break
                 section.append(text)
             for text in section:
@@ -772,6 +778,94 @@ class TestFunnelSettingsSection(unittest.TestCase):
                 root.destroy()
             except tk.TclError:
                 pass
+
+
+class TestFunnelDoubleStartAndUntracked(FunnelControllerCase):
+    """v1.3.3: 29 Dec 2026 double-start / orphaned backend."""
+
+    def test_second_start_during_startup_launches_nothing(self):
+        import threading
+        controller = self.make_controller()
+        entered = threading.Event()
+        release = threading.Event()
+        starts = []
+        real_start = self.backend.start
+
+        def blocking_start(token):
+            starts.append(token)
+            entered.set()
+            release.wait(5)
+            return real_start(token)
+
+        self.backend.start = blocking_start
+        calls = {"n": 0}
+
+        def probe(host, port, timeout=3.0):
+            calls["n"] += 1
+            return calls["n"] >= 3
+
+        result = {}
+        with mock.patch.object(funnel, "probe_running", probe):
+            thread = threading.Thread(
+                target=lambda: result.update(
+                    r=controller.start("google-secret", "internal-token")))
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertTrue(controller.is_starting)
+                ok, message = controller.start(
+                    "google-secret", "internal-token")
+                self.assertFalse(ok)
+                self.assertIn("already starting", message)
+            finally:
+                release.set()
+                thread.join(5)
+        self.assertEqual(len(starts), 1)
+        self.assertTrue(result["r"][0], result["r"])
+        self.assertFalse(controller.is_starting)
+        controller.stop()
+
+    def test_untracked_backend_surfaces_and_stop_clears_it(self):
+        controller = self.make_controller()
+        held = {8086: True, 8085: False}
+
+        def probe(host, port, timeout=3.0):
+            return held.get(port, False)
+
+        def stop_external(host, port, timeout=5.0):
+            held[port] = False
+            return True, f"stopped {port}"
+
+        with mock.patch.object(funnel, "probe_running", probe), \
+                mock.patch.object(funnel, "stop_external_listener",
+                                  stop_external):
+            self.assertTrue(controller.is_external_running)
+            ok, message = controller.stop()
+            self.assertTrue(ok, message)
+            self.assertFalse(held[8086])
+            self.assertFalse(controller.is_external_running)
+        # Funnel mapping removal was attempted for the public port.
+        self.assertTrue(any("off" in c for c in self.commands))
+
+    def test_teardown_verifies_ports_and_clears_survivor(self):
+        controller = self.make_controller()
+        held = {8086: True, 8085: False}
+        cleared = []
+
+        def probe(host, port, timeout=3.0):
+            return held.get(port, False)
+
+        def stop_external(host, port, timeout=5.0):
+            cleared.append(port)
+            held[port] = False
+            return True, f"stopped {port}"
+
+        with mock.patch.object(funnel, "probe_running", probe), \
+                mock.patch.object(funnel, "stop_external_listener",
+                                  stop_external):
+            controller._teardown()
+        self.assertEqual(cleared, [8086])
+        self.assertFalse(held[8086])
 
 
 if __name__ == "__main__":

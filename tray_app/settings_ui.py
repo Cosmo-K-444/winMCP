@@ -159,12 +159,22 @@ def show_settings(parent, settings: Settings, on_saved, on_show_output=None,
             if button is None:
                 continue
             try:
-                running = bool(is_running(module.key))
+                state = is_running(module.key)
             except Exception:
-                running = False
+                state = False
             try:
-                button.configure(
-                    text=f"Stop {module.name}" if running else f"Start {module.name}")
+                if state == "starting":
+                    # Labels only, no helper text: the button names
+                    # the in-flight state and cannot be pressed
+                    # again until it settles (v1.3.3).
+                    button.configure(text=f"Starting {module.name}…",
+                                     state="disabled")
+                elif state:
+                    button.configure(text=f"Stop {module.name}",
+                                     state="normal")
+                else:
+                    button.configure(text=f"Start {module.name}",
+                                     state="normal")
             except tk.TclError:
                 pass
 

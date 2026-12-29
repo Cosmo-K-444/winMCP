@@ -559,6 +559,7 @@ class TestMenu(unittest.TestCase):
         # module_running = owned OR already listening on the endpoint
         # (another tray instance / a manual launch).
         app.module_running.side_effect = lambda k: k in running or k in external
+        app.module_starting.side_effect = lambda k: False
         app.module_has_token.side_effect = lambda k: k in tokens
         app.settings = cfg.Settings(host="127.0.0.1", port=8082)
         app.settings.autostart = False
@@ -1087,8 +1088,9 @@ class TestSettingsStartStop(unittest.TestCase):
                 self._target(*self._args)
 
         app = TrayApp.__new__(TrayApp)
-        app.controllers = {"platform": mock.Mock(is_running=False),
-                           "ableton": mock.Mock(is_running=True)}
+        app.controllers = {
+            "platform": mock.Mock(is_running=False, is_starting=False),
+            "ableton": mock.Mock(is_running=True, is_starting=False)}
         # toggle_server decides on module_running (owned OR already
         # listening), not is_running.
         app.module_running = mock.Mock(side_effect=lambda k: k == "ableton")
@@ -1855,7 +1857,7 @@ class TestSettingsVersion(unittest.TestCase):
 
     def test_version_is_1_3_0(self):
         from tray_app import __version__
-        self.assertEqual(__version__, "1.3.1")
+        self.assertEqual(__version__, "1.3.4")
 
     def test_version_label_in_settings_dialog(self):
         import tkinter as tk
@@ -2655,6 +2657,235 @@ class TestIconVerification(unittest.TestCase):
         self.assertTrue(ui._wait_for_icon_shown(timeout=1.0))
         ui, app, icon = self._ui_with_icon(hwnd=None, visible=False)
         self.assertFalse(ui._wait_for_icon_shown(timeout=0.05))
+
+
+class TestEndpointProbeCache(unittest.TestCase):
+    """v1.3.2: endpoint state is probed on background threads and
+    cached; UI reads never block on the network (a stopped module
+    whose address drops the connection used to freeze Settings for
+    the full 1 s probe timeout on every 500 ms poll)."""
+
+    def _module(self, key="ableton", kind="ableton", port=8083):
+        return ModuleSpec(key=key, name=key, host="100.64.0.1",
+                          port=port, auth_env="MCP_PROXY_AUTH_TOKEN",
+                          token_account=f"{key}-token", kind=kind)
+
+    def test_get_never_blocks_while_probe_hangs(self):
+        import threading
+        import time
+        release = threading.Event()
+        calls = []
+
+        def hanging_probe(host, port, timeout):
+            calls.append((host, port, timeout))
+            release.wait(5)
+            return True
+
+        module = self._module()
+        cache = server.EndpointProbeCache(
+            lambda: [module], probe=hanging_probe, interval=0.01)
+        cache.start()
+        try:
+            start = time.monotonic()
+            for _ in range(20):
+                self.assertFalse(cache.get("ableton"))
+            self.assertLess(time.monotonic() - start, 0.5)
+            # Probe runs in the background with the same 1 s timeout.
+            deadline = time.monotonic() + 2
+            while not calls and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(calls[0], ("100.64.0.1", 8083, 1.0))
+            release.set()
+            deadline = time.monotonic() + 2
+            while not cache.get("ableton") and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(cache.get("ableton"))
+        finally:
+            release.set()
+            cache.stop()
+
+    def test_probe_once_caches_result_and_failure(self):
+        module = self._module()
+        cache = server.EndpointProbeCache(
+            lambda: [module], probe=lambda h, p, timeout: True)
+        self.assertTrue(cache.probe_once(module))
+        self.assertTrue(cache.get("ableton"))
+
+        def boom(host, port, timeout):
+            raise OSError("dropped")
+
+        cache = server.EndpointProbeCache(lambda: [module], probe=boom)
+        self.assertFalse(cache.probe_once(module))
+        self.assertFalse(cache.get("ableton"))
+        self.assertFalse(cache.get("unknown"))
+
+    def test_funnel_module_is_probed_for_untracked_backend(self):
+        # v1.3.3: the cached background probe of 8086 surfaces an
+        # untracked backend so the UI can offer Stop as the remedy.
+        probed = []
+        funnel = self._module(key="funnel", kind="funnel", port=8086)
+        cache = server.EndpointProbeCache(
+            lambda: [funnel],
+            probe=lambda h, p, timeout: probed.append(p) or True,
+            interval=0.01)
+        cache.start()
+        try:
+            import time
+            deadline = time.monotonic() + 2
+            while not cache.get("funnel") and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertIn(8086, probed)
+            self.assertTrue(cache.get("funnel"))
+        finally:
+            cache.stop()
+
+    def test_probe_listening_is_tcp_only_and_sends_nothing(self):
+        # v1.3.4: presence probe must not send an HTTP request, or
+        # the server logs a 401 twice a second.
+        import socket
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(2)
+        port = listener.getsockname()[1]
+        try:
+            self.assertTrue(server.probe_listening("127.0.0.1", port,
+                                                  timeout=1.0))
+            conn, _ = listener.accept()
+            conn.settimeout(1)
+            self.assertEqual(conn.recv(1024), b"")  # closed, no bytes
+            conn.close()
+        finally:
+            listener.close()
+        self.assertFalse(server.probe_listening("127.0.0.1", port,
+                                               timeout=0.5))
+
+    def test_probe_cache_default_probe_is_tcp_listening(self):
+        cache = server.EndpointProbeCache(lambda: [])
+        self.assertIs(cache._probe, server.probe_listening)
+
+    def test_tray_app_endpoint_running_reads_cache_not_network(self):
+        from tray_app.app import TrayApp
+        app = object.__new__(TrayApp)
+        module = self._module()
+        app.settings = mock.Mock()
+        app.settings.servers = [module]
+        app.settings.module = lambda key: module if key == "ableton" else None
+        app.controllers = {}
+        app._endpoint_cache = mock.Mock()
+        app._endpoint_cache.get.return_value = True
+        with mock.patch("tray_app.server.probe_running") as probe:
+            self.assertTrue(app.endpoint_running("ableton"))
+            self.assertTrue(app.module_running("ableton"))
+            self.assertTrue(app.any_running())
+            probe.assert_not_called()
+        app._endpoint_cache.get.assert_called_with("ableton")
+
+
+class TestStartSerializationAndTreeStop(unittest.TestCase):
+    """v1.3.3: slow uvx installs, double-start, tree teardown."""
+
+    def test_backend_wait_covers_slow_install(self):
+        self.assertEqual(server.START_TIMEOUT_SECONDS, 120.0)
+        controller = server.ServerController(
+            _platform_module(), log=lambda m: None)
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.stdout = iter(())
+        probes = {"n": 0}
+
+        def probe(host, port, timeout=3.0):
+            probes["n"] += 1
+            # Port-free check first, then a long install: the
+            # endpoint answers only on the 12th probe.
+            return probes["n"] >= 12
+
+        with mock.patch.object(server.subprocess, "Popen",
+                               return_value=proc), \
+                mock.patch.object(server, "probe_running", probe), \
+                mock.patch.object(server, "PROBE_INTERVAL_SECONDS", 0):
+            ok, message = controller.start("token")
+        self.assertTrue(ok, message)
+        self.assertGreaterEqual(probes["n"], 12)
+
+    def test_second_start_during_startup_launches_nothing(self):
+        import threading
+        controller = server.ServerController(
+            _platform_module(), log=lambda m: None)
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.stdout = iter(())
+        entered = threading.Event()
+        release = threading.Event()
+        probes = {"n": 0}
+
+        def probe(host, port, timeout=3.0):
+            probes["n"] += 1
+            if probes["n"] == 1:
+                return False  # port-free check
+            entered.set()
+            release.wait(5)
+            return True
+
+        result = {}
+        with mock.patch.object(server.subprocess, "Popen",
+                               return_value=proc) as popen, \
+                mock.patch.object(server, "probe_running", probe), \
+                mock.patch.object(server, "PROBE_INTERVAL_SECONDS", 0):
+            thread = threading.Thread(
+                target=lambda: result.update(r=controller.start("token")))
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertTrue(controller.is_starting)
+                ok, message = controller.start("token")
+                self.assertFalse(ok)
+                self.assertIn("already starting", message)
+            finally:
+                release.set()
+                thread.join(5)
+        self.assertEqual(popen.call_count, 1)
+        self.assertTrue(result["r"][0], result["r"])
+        self.assertFalse(controller.is_starting)
+
+    def test_windows_terminate_kills_whole_tree(self):
+        controller = server.ServerController(
+            _platform_module(), log=lambda m: None)
+        proc = mock.Mock()
+        proc.pid = 1234
+        with mock.patch.object(server.platform, "system",
+                               return_value="Windows"), \
+                mock.patch.object(server.subprocess, "run") as run:
+            controller._terminate_tree(proc)
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd, ["taskkill", "/T", "/PID", "1234"])
+        proc.terminate.assert_not_called()
+
+    def test_stop_verifies_port_free_and_clears_survivor(self):
+        controller = server.ServerController(
+            _platform_module(), log=lambda m: None)
+        proc = mock.Mock()
+        proc.poll.return_value = 0
+        controller._proc = proc
+        held = {"up": True}
+
+        def probe(host, port, timeout=3.0):
+            return held["up"]
+
+        cleared = []
+
+        def stop_external(host, port, timeout=5.0):
+            cleared.append((host, port))
+            held["up"] = False
+            return True, "stopped survivor"
+
+        with mock.patch.object(server, "probe_running", probe), \
+                mock.patch.object(server, "stop_external_listener",
+                                  stop_external):
+            ok, message = controller.stop()
+        self.assertTrue(ok, message)
+        self.assertEqual(cleared, [("127.0.0.1", 8082)])
+        self.assertFalse(held["up"])
 
 
 if __name__ == "__main__":

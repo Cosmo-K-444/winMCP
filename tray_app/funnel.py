@@ -61,7 +61,9 @@ import urllib.request
 from pathlib import Path
 
 from .modules import FUNNEL_KEY, ModuleSpec
-from .server import ServerController, probe_running, windows_hidden_console_kwargs
+from .server import (ServerController, probe_running,
+                     stop_external_listener,
+                     windows_hidden_console_kwargs)
 
 FUNNEL_PROXY_HOST = "127.0.0.1"
 FUNNEL_PROXY_PORT = 8085
@@ -106,6 +108,8 @@ SET_C_TOOLS = [
     "Wait", "WaitFor", "App", "ControlStatus",
 ]
 
+# Proxy OAuth-challenge wait. The backend wait is
+# server.START_TIMEOUT_SECONDS (120 s, covers cold uvx installs).
 START_TIMEOUT_SECONDS = 30.0
 PROBE_INTERVAL_SECONDS = 0.5
 STOP_TIMEOUT_SECONDS = 5.0
@@ -403,10 +407,16 @@ class FunnelController:
         self._backend = backend_controller
         self._proxy_proc: subprocess.Popen | None = None
         self._running = False
+        self._starting = False
         self._stopping = False
         self._snapshot: dict | None = None
         self._secrets: list[str] = []
         self._lock = threading.Lock()
+        # Start/stop serialization (v1.3.3): one operation at a
+        # time. A second Start during startup is reported, never
+        # launched (29 Dec 2026 double-start bind error); Stop
+        # waits for an in-flight Start to finish.
+        self._op_lock = threading.Lock()
 
     # -- state ---------------------------------------------------------
     @property
@@ -417,8 +427,22 @@ class FunnelController:
                         and self._proxy_proc.poll() is None)
 
     @property
+    def is_starting(self) -> bool:
+        with self._lock:
+            return self._starting
+
+    @property
     def is_external_running(self) -> bool:
-        return False
+        """True if the backend or proxy port answers while this
+        controller is off and not starting: an untracked process
+        holds 8086/8085 (29 Dec 2026 orphaned backend). The UI
+        shows Stop for this state, and stop() clears it."""
+        if self.is_running or self.is_starting:
+            return False
+        return (probe_running(FUNNEL_BACKEND_HOST, FUNNEL_BACKEND_PORT,
+                              timeout=1.0)
+                or probe_running(FUNNEL_PROXY_HOST, FUNNEL_PROXY_PORT,
+                                 timeout=1.0))
 
     def _notify_state(self) -> None:
         if self._on_state_change is not None:
@@ -430,6 +454,21 @@ class FunnelController:
     # -- start ---------------------------------------------------------
     def start(self, google_client_secret: str,
               internal_token: str) -> tuple[bool, str]:
+        if not self._op_lock.acquire(blocking=False):
+            return False, "Windows-MCP Funnel is already starting."
+        with self._lock:
+            self._starting = True
+        self._notify_state()
+        try:
+            return self._start(google_client_secret, internal_token)
+        finally:
+            with self._lock:
+                self._starting = False
+            self._op_lock.release()
+            self._notify_state()
+
+    def _start(self, google_client_secret: str,
+               internal_token: str) -> tuple[bool, str]:
         module = self.module
         if self.is_running:
             return True, "Windows-MCP Funnel is already running."
@@ -450,12 +489,14 @@ class FunnelController:
             return False, message
         if probe_running(FUNNEL_BACKEND_HOST, FUNNEL_BACKEND_PORT, timeout=1.0):
             return False, (f"Port {FUNNEL_BACKEND_PORT} is already in use "
-                           f"on {FUNNEL_BACKEND_HOST} — another server may "
-                           "already be running. Stop it first.")
+                           f"on {FUNNEL_BACKEND_HOST} — an untracked "
+                           "backend is holding it. Use Stop "
+                           "Windows-MCP Funnel to clear it, then Start.")
         if probe_running(FUNNEL_PROXY_HOST, FUNNEL_PROXY_PORT, timeout=1.0):
             return False, (f"Port {FUNNEL_PROXY_PORT} is already in use "
-                           f"on {FUNNEL_PROXY_HOST} — another server may "
-                           "already be running. Stop it first.")
+                           f"on {FUNNEL_PROXY_HOST} — an untracked "
+                           "proxy is holding it. Use Stop "
+                           "Windows-MCP Funnel to clear it, then Start.")
         hostname = tailscale_hostname(self._runner)
         if not hostname:
             return False, ("Could not read this machine's Tailscale "
@@ -557,16 +598,64 @@ class FunnelController:
 
     # -- stop ----------------------------------------------------------
     def stop(self) -> tuple[bool, str]:
+        # Serialized with Start (v1.3.3).
+        with self._op_lock:
+            return self._stop()
+
+    def _stop(self) -> tuple[bool, str]:
         with self._lock:
             snapshot = self._snapshot
             was_running = self._running or self._proxy_proc is not None
             self._stopping = True
             self._running = False
-        if not was_running and self._backend is None:
+            backend = self._backend
+        if not was_running and backend is None:
+            # Untracked backend/proxy holding 8086/8085 (v1.3.3):
+            # Stop is the remedy the UI offers for that state, so
+            # it must clear the ports and any Funnel mapping
+            # instead of reporting "not running".
+            if self.is_external_running:
+                return self._stop_untracked()
             return True, "Windows-MCP Funnel is not running."
         self._teardown(snapshot=snapshot)
         self._log("Windows-MCP Funnel stopped.")
         self._notify_state()
+        return True, "Windows-MCP Funnel stopped."
+
+    def _stop_untracked(self) -> tuple[bool, str]:
+        self._log("Windows-MCP Funnel backend or proxy was started "
+                  "outside this tray — stopping it …")
+        rc, out, err = self._runner(
+            funnel_off_command(int(self.module.public_port)))
+        if rc != 0:
+            self._log("ERROR: Could not turn Tailscale Funnel off on "
+                      f"public port {self.module.public_port}: "
+                      f"{(err or out).strip() or 'tailscale command failed'}")
+        ok = True
+        for host, port in ((FUNNEL_PROXY_HOST, FUNNEL_PROXY_PORT),
+                           (FUNNEL_BACKEND_HOST, FUNNEL_BACKEND_PORT)):
+            if probe_running(host, port, timeout=1.0):
+                port_ok, message = stop_external_listener(host, port)
+                self._log(message)
+                ok = ok and port_ok
+        # Verify both ports are actually free before reporting.
+        deadline = time.time() + STOP_TIMEOUT_SECONDS
+        while time.time() < deadline and (
+                probe_running(FUNNEL_BACKEND_HOST, FUNNEL_BACKEND_PORT,
+                              timeout=1.0)
+                or probe_running(FUNNEL_PROXY_HOST, FUNNEL_PROXY_PORT,
+                                 timeout=1.0)):
+            time.sleep(0.25)
+        if (probe_running(FUNNEL_BACKEND_HOST, FUNNEL_BACKEND_PORT,
+                          timeout=1.0)
+                or probe_running(FUNNEL_PROXY_HOST, FUNNEL_PROXY_PORT,
+                                 timeout=1.0)):
+            ok = False
+        self._notify_state()
+        if not ok:
+            return False, ("Could not stop the untracked Windows-MCP "
+                           "Funnel backend or proxy — a port still answers.")
+        self._log("Windows-MCP Funnel stopped.")
         return True, "Windows-MCP Funnel stopped."
 
     def _teardown(self, snapshot: dict | None = None) -> None:
@@ -598,10 +687,31 @@ class FunnelController:
                 except subprocess.TimeoutExpired:
                     pass
         if backend is not None:
+            # ServerController.stop kills the whole backend tree
+            # and verifies port 8086 frees (v1.3.3).
             backend.stop()
+        # Verify both ports freed; clear any surviving listener
+        # tree by port instead of leaving an orphan behind.
+        for host, port in ((FUNNEL_PROXY_HOST, FUNNEL_PROXY_PORT),
+                           (FUNNEL_BACKEND_HOST, FUNNEL_BACKEND_PORT)):
+            if probe_running(host, port, timeout=1.0):
+                self._log(f"ERROR: {host}:{port} still answers after "
+                          "Windows-MCP Funnel teardown — stopping the "
+                          "remaining listener …")
+                _ok, message = stop_external_listener(host, port)
+                self._log(message)
         self._secrets = []
 
     def _terminate(self, proc) -> None:
+        # Whole tree on Windows (taskkill /T, no /F yet):
+        # proc.terminate() alone orphans children (v1.3.3).
+        if platform.system() == "Windows":
+            try:
+                subprocess.run(["taskkill", "/T", "/PID", str(proc.pid)],
+                               capture_output=True, timeout=10)
+                return
+            except Exception:
+                pass
         try:
             proc.terminate()
         except OSError:
@@ -675,7 +785,7 @@ class FunnelController:
         Manual only, confirmed in Settings (guard 12). The module
         must be stopped: the proxy holds its database open while
         running."""
-        if self.is_running:
+        if self.is_running or self.is_starting or self.is_external_running:
             return False, "Stop Windows-MCP Funnel first."
         try:
             if self._data_path.exists():

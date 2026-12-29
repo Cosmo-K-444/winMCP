@@ -35,7 +35,7 @@ from . import autostart, secrets
 from .config import APP_NAME, Settings, config_dir, log_path, server_log_path
 from .modules import FUNNEL_KEY, PLATFORM_KEY, ModuleSpec
 from .pathfix import ensure_tool_path
-from .server import ServerController, probe_running
+from .server import EndpointProbeCache, ServerController
 
 
 def setup_logging() -> logging.Logger:
@@ -74,6 +74,14 @@ class TrayApp:
             else:
                 self.controllers[module.key] = ServerController(
                     module, self._log, log_file=server_log_path(module.key))
+        # Endpoint state for UI reads (Settings poll, tray refresh
+        # and title) is probed on background threads and cached
+        # (v1.3.2): probing on the UI thread froze Settings for the
+        # full 1 s timeout on every poll whenever a stopped
+        # module's address dropped the connection.
+        self._endpoint_cache = EndpointProbeCache(
+            lambda: self.settings.servers)
+        self._endpoint_cache.start()
         self._tk_root: tk.Tk | None = None
         self._tk_lock = threading.Lock()
         self.tray = None  # set in run()
@@ -119,14 +127,30 @@ class TrayApp:
         controller = self.controllers.get(key)
         return bool(controller is not None and controller.is_running)
 
+    def module_starting(self, key: str) -> bool:
+        controller = self.controllers.get(key)
+        return bool(controller is not None
+                    and getattr(controller, "is_starting", False))
+
+    def module_state(self, key: str):
+        """UI state for Start/Stop labels: "starting" while a Start
+        is in flight (v1.3.3 — the button must not offer Start
+        again during the slow backend wait), True when running or
+        an untracked process holds the endpoint (Stop is the
+        remedy), else False."""
+        if self.module_starting(key):
+            return "starting"
+        return self.module_running(key)
+
     def module_running(self, key: str) -> bool:
         """True if the module's server is up — started by this tray
         OR already listening on its endpoint (another tray instance,
-        a manual launch). This is the state the tray menu and the
-        Settings Start/Stop buttons show; is_running() stays
-        owned-only (it answers "did THIS tray start it", which quit()
-        needs)."""
-        return self.is_running(key) or self.endpoint_running(key)
+        a manual launch, an untracked Funnel backend on 8086). This
+        is the state the tray menu and the Settings Start/Stop
+        buttons show; is_running() stays owned-only (it answers
+        "did THIS tray start it", which quit() needs)."""
+        return (self.is_running(key) or self.module_starting(key)
+                or self.endpoint_running(key))
 
     def module_has_token(self, key: str) -> bool:
         module = self._module(key)
@@ -134,16 +158,18 @@ class TrayApp:
 
     def endpoint_running(self, key: str, timeout: float = 1.0) -> bool:
         """True if the module's endpoint answers (the server may have
-        been started outside the tray)."""
+        been started outside the tray). Reads the background probe
+        cache (v1.3.2) — never blocks on the network, may lag
+        reality by about a second. `timeout` is kept for call-site
+        compatibility; the cache probes with that same 1 s timeout."""
         module = self._module(key)
         if module is None:
             return False
-        if module.kind == "funnel":
-            # The Funnel module's state is its controller's state
-            # (backend + proxy + Funnel mapping together), not a
-            # bare probe of the backend port.
-            return self.is_running(key)
-        return probe_running(module.host, module.port, timeout=timeout)
+        # Funnel included (v1.3.3): the cached background probe of
+        # 127.0.0.1:8086 surfaces an untracked backend holding the
+        # port while the controller is off, so the UI shows Stop
+        # (the remedy) instead of a Start that refuses.
+        return self._endpoint_cache.get(key)
 
     def any_running(self) -> bool:
         """True if any module is running — either started by this tray
@@ -247,6 +273,11 @@ class TrayApp:
         is_running): a server started outside this tray must be
         stopped, not started again (that would fail with the bind
         error)."""
+        if self.module_starting(key):
+            # Second press during startup: reported, launches
+            # nothing (v1.3.3 double-start fix).
+            self._log(f"{key} is already starting.")
+            return
         if self.module_running(key):
             threading.Thread(target=self.stop_server, args=(key,),
                              daemon=True).start()
@@ -325,7 +356,7 @@ class TrayApp:
             root, self.settings, on_saved,
             on_show_output=lambda key: self._show_output_on_main_thread(key),
             on_start_stop=lambda key: self.toggle_server(key),
-            is_running=lambda key: self.module_running(key),
+            is_running=lambda key: self.module_state(key),
             on_reset_signins=self.reset_funnel_signins))
 
     def show_output(self, key: str = PLATFORM_KEY) -> None:
@@ -360,11 +391,13 @@ class TrayApp:
             self._notify_error(f"Could not open the log: {e}")
 
     def quit(self) -> None:
+        self._endpoint_cache.stop()
         # Stopping the servers on quit is the safe default: leaving
         # them running after the tray is gone would hide the off-switch.
         for key, controller in self.controllers.items():
             module = self._module(key)
-            if controller.is_running or (
+            if controller.is_running or getattr(
+                    controller, "is_starting", False) or (
                     module is not None and module.kind == "funnel"):
                 # Funnel stop is unconditional: it also removes the
                 # Funnel mapping and backend if the proxy already

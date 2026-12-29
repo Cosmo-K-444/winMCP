@@ -56,6 +56,7 @@ from __future__ import annotations
 import os
 import platform
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -66,7 +67,11 @@ from pathlib import Path
 from .modules import ABLETON_KEY, RESONA_BINARY, ModuleSpec, platform_id
 
 # How long to wait after launch for the endpoint to answer.
-START_TIMEOUT_SECONDS = 30.0
+# 120 s (v1.3.3): a cold uvx cache installs the server's packages
+# before the endpoint exists — 83 packages and about 35 s total on
+# 29 Dec 2026. The old 30 s wait declared failure while the Funnel
+# backend was still coming up, and teardown then orphaned it.
+START_TIMEOUT_SECONDS = 120.0
 PROBE_INTERVAL_SECONDS = 0.5
 # Graceful-stop wait before the force-kill of the process tree.
 STOP_TIMEOUT_SECONDS = 5.0
@@ -274,6 +279,95 @@ def probe_running(host: str, port: int, timeout: float = 3.0) -> bool:
         return False
 
 
+def probe_listening(host: str, port: int, timeout: float = 1.0) -> bool:
+    """True if something accepts a TCP connection on host:port.
+
+    Presence only, no HTTP request sent (v1.3.4): the background
+    state probe runs every 0.5 s, and the old unauthenticated
+    GET /mcp probe made the server log a 401 line twice a second,
+    flooding its output. A bare connect/close logs nothing.
+    Semantics for UI state: listening = up. This no longer proves
+    the listener answers MCP/HTTP (probe_running still does that
+    for startup/health checks); a non-MCP listener on the port
+    would also read as up, where the HTTP probe read any HTTP
+    answer as up too.
+    """
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+class EndpointProbeCache:
+    """Cached endpoint state, probed on background threads (v1.3.2).
+
+    The Settings Start/Stop poll and the tray refresh/title used to
+    call probe_running() on the UI thread. A stopped module whose
+    address drops (rather than refuses) the connection burns the
+    full 1 s probe timeout on every 500 ms poll, freezing the
+    window most of the time. Here one daemon thread per module
+    probes in the background and caches the result; UI reads are
+    instant dict lookups and may lag reality by about a second.
+    Probe timeout unchanged; probe is TCP connect only (v1.3.4,
+    see probe_listening) so it writes no 401 lines to server logs.
+    The Funnel module is probed too (v1.3.3): its backend port
+    answering while its controller is off means an untracked
+    backend holds 8086, which the UI must surface with a Stop
+    instead of a Start that refuses. The probe is background and
+    loopback, so it cannot freeze the UI."""
+
+    def __init__(self, modules_provider, probe=probe_listening,
+                 interval: float = 0.5, timeout: float = 1.0):
+        self._modules_provider = modules_provider
+        self._probe = probe
+        self._interval = interval
+        self._timeout = timeout
+        self._state: dict[str, bool] = {}
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+
+    def start(self) -> None:
+        if self._threads:
+            return
+        for module in self._modules_provider():
+            thread = threading.Thread(
+                target=self._loop, args=(module.key,), daemon=True,
+                name=f"endpoint-probe-{module.key}")
+            thread.start()
+            self._threads.append(thread)
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def get(self, key: str) -> bool:
+        """Last probed state for `key`; False until the first probe
+        completes. Never blocks on the network."""
+        with self._lock:
+            return self._state.get(key, False)
+
+    def probe_once(self, module: ModuleSpec) -> bool:
+        """Probe one module now and cache the result. Called from
+        the background threads; tests may call it directly."""
+        try:
+            result = bool(self._probe(module.host, module.port,
+                                      timeout=self._timeout))
+        except Exception:
+            result = False
+        with self._lock:
+            self._state[module.key] = result
+        return result
+
+    def _loop(self, key: str) -> None:
+        while not self._stop.is_set():
+            module = next((m for m in self._modules_provider()
+                           if m.key == key), None)
+            if module is not None:
+                self.probe_once(module)
+            self._stop.wait(self._interval)
+
+
 class ServerController:
     """Start/stop one MCP server module. Thread-safe enough for tray callbacks.
 
@@ -294,11 +388,21 @@ class ServerController:
         self._proc: subprocess.Popen | None = None
         self._lock = threading.Lock()
         self._watch_thread: threading.Thread | None = None
+        # Start/stop serialization (v1.3.3): one operation at a
+        # time. A second Start during startup is reported, never
+        # launched; Stop waits for an in-flight Start to finish.
+        self._op_lock = threading.Lock()
+        self._starting = False
 
     @property
     def is_running(self) -> bool:
         with self._lock:
             return self._proc is not None and self._proc.poll() is None
+
+    @property
+    def is_starting(self) -> bool:
+        with self._lock:
+            return self._starting
 
     @property
     def is_external_running(self) -> bool:
@@ -310,6 +414,20 @@ class ServerController:
             self.module.host, self.module.port)
 
     def start(self, token: str) -> tuple[bool, str]:
+        """Start the server, serialized: a second Start while one
+        is in flight is reported and launches nothing (v1.3.3)."""
+        if not self._op_lock.acquire(blocking=False):
+            return False, f"{self.module.name} is already starting."
+        with self._lock:
+            self._starting = True
+        try:
+            return self._start(token)
+        finally:
+            with self._lock:
+                self._starting = False
+            self._op_lock.release()
+
+    def _start(self, token: str) -> tuple[bool, str]:
         """Start the server. Returns (ok, message). Never logs the token."""
         module = self.module
         if not token:
@@ -361,8 +479,12 @@ class ServerController:
                 return True, "Server is running."
             time.sleep(PROBE_INTERVAL_SECONDS)
         # Timed out waiting for the probe, but the process is alive.
+        # That is a failed start (v1.3.3), not a running server: the
+        # process stays tracked so Stop can kill its tree, and the
+        # Funnel Start failure path tears it down instead of
+        # orphaning a backend that binds after the failure report.
         self._log("Server process is alive but the endpoint did not answer in time.")
-        return True, "Server process started, but the endpoint did not answer — check View log."
+        return False, "Server process started, but the endpoint did not answer — check View log."
 
     def _drain_output(self, proc: subprocess.Popen) -> None:
         # The server never prints the token; still, never log a line
@@ -399,6 +521,12 @@ class ServerController:
                     self._proc = None
 
     def stop(self) -> tuple[bool, str]:
+        # Serialized with Start (v1.3.3): Stop waits for an
+        # in-flight Start instead of racing it.
+        with self._op_lock:
+            return self._stop()
+
+    def _stop(self) -> tuple[bool, str]:
         with self._lock:
             proc = self._proc
             self._proc = None
@@ -426,6 +554,21 @@ class ServerController:
                     pass
             if proc.poll() is None:
                 return False, f"Could not stop {self.module.name}: the process would not die."
+            # The direct child dying is not proof the port freed:
+            # a grandchild (uvx -> uv -> python) can survive and
+            # keep holding it (29 Dec 2026 orphaned 8086 backend).
+            # Verify the endpoint goes quiet; if it still answers,
+            # kill the remaining listener's tree by port.
+            if not self._wait_port_free(timeout=1.0):
+                self._log(f"{self.module.name} process stopped but "
+                          f"{self.module.host}:{self.module.port} still "
+                          "answers — stopping the remaining listener …")
+                ok, message = stop_external_listener(
+                    self.module.host, self.module.port)
+                self._log(message)
+                if not ok or not self._wait_port_free(timeout=1.0):
+                    return False, (f"Could not stop {self.module.name}: "
+                                   f"port {self.module.port} still answers.")
             self._log(f"{self.module.name} stopped.")
             return True, "Server stopped."
         # No process owned by this tray — but something may still be
@@ -439,13 +582,32 @@ class ServerController:
             return ok, message
         return True, "Server is not running."
 
+    def _wait_port_free(self, timeout: float = STOP_TIMEOUT_SECONDS) -> bool:
+        """True once the module endpoint stops answering."""
+        deadline = time.time() + timeout
+        while True:
+            if not probe_running(self.module.host, self.module.port,
+                                 timeout=1.0):
+                return True
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.25)
+
     def _terminate_tree(self, proc: subprocess.Popen) -> None:
-        """Graceful stop of the whole process tree."""
+        """Graceful stop of the whole process tree. On Windows
+        proc.terminate() kills only the direct child (uvx) and
+        orphans its tree — the 29 Dec 2026 8086 orphan — so the
+        whole tree is terminated with taskkill /T (no /F yet;
+        _kill_tree force-kills if this does not work)."""
         if platform.system() == "Windows":
             try:
-                proc.terminate()
-            except OSError:
-                pass
+                subprocess.run(["taskkill", "/T", "/PID", str(proc.pid)],
+                               capture_output=True, timeout=10)
+            except Exception:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
         else:
             # The server runs in its own session (start_new_session),
             # so its process group is just the server + its children.

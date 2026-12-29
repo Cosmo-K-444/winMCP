@@ -130,6 +130,29 @@ running with its off-switch gone.
 
 ## Windows-MCP Funnel (Windows only, v1.3.0; capture fix v1.3.1)
 
+v1.3.4 fixes probe log spam: the background endpoint-state probe
+is a plain TCP connect instead of an unauthenticated HTTP request
+every 0.5 s, so servers no longer log a 401 line twice a second.
+UI state semantics: listening on the port reads as up; startup and
+health checks still require a real HTTP answer.
+
+v1.3.3 fixes the 29 Dec 2026 double-start: Start is serialized
+with a starting state on the Settings button and tray menu, so a
+second press during startup launches nothing; the backend wait is
+120 s, covering cold `uvx` package installs (83 packages, about
+35 s observed) instead of failing while the backend is still
+coming up; teardown kills the whole backend/proxy process tree
+and verifies ports 8085/8086 actually free; and an untracked
+backend holding port 8086 shows as Stop in Settings and the tray,
+which clears it, instead of Start refusing with no remedy. The
+same start serialization applies to every module.
+
+v1.3.2 fixes tray/Settings slowness: endpoint state is probed on
+background threads and cached, instead of probing on the UI thread
+on every Settings poll (a stopped module whose address drops the
+connection froze the window for the full 1 s probe timeout each
+poll). Start/Stop labels may lag reality by about a second.
+
 v1.3.1 fixes Tailscale CLI output capture on Windows: output is
 captured through temporary files, not pipes (pipe capture returned
 empty output on Windows, leaving the Gemini address and Google

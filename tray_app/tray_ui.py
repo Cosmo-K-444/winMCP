@@ -107,7 +107,8 @@ class TrayUI:
                 enabled=lambda item, k=key: not app.module_running(k)))
             items.append(MenuItem(
                 f"Stop {module.name}", self._make_stop(key),
-                enabled=lambda item, k=key: app.module_running(k)))
+                enabled=lambda item, k=key: app.module_running(k)
+                and not app.module_starting(k)))
         items.append(MenuItem("Settings…", self._on_settings))
         for module in app.modules():
             key = module.key
