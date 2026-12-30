@@ -1,7 +1,7 @@
 """MCP server process control — one ServerController per module.
 
 Platform module:
-  Windows: uvx --python 3.14 windows-mcp serve --transport streamable-http
+  Windows: uvx --python 3.14 windows-mcp@0.9.1 serve --transport streamable-http
            --host <host> --port <port>
   macOS:   uvx macos-mcp serve --transport streamable-http
            --host <host> --port <port>
@@ -77,8 +77,17 @@ PROBE_INTERVAL_SECONDS = 0.5
 STOP_TIMEOUT_SECONDS = 5.0
 
 
+# Pinned (v1.3.5): unpinned, uvx re-resolved the newest windows-mcp
+# release and rebuilt its environment on every Start ("Installed 83
+# packages"), and an upstream release could change behaviour with no
+# decision. Pinned, uvx reuses the cached environment and starts
+# fast; upgrading is an explicit edit of this constant. macOS stays
+# unpinned ("macos-mcp") — out of scope for the pin.
+WINDOWS_MCP_PACKAGE = "windows-mcp@0.9.1"
+
+
 def server_package() -> str:
-    return "windows-mcp" if platform_id() == "windows" else "macos-mcp"
+    return WINDOWS_MCP_PACKAGE if platform_id() == "windows" else "macos-mcp"
 
 
 def auth_env_name() -> str:

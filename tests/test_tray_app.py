@@ -200,13 +200,22 @@ class TestServerCommand(unittest.TestCase):
     def test_windows_command_has_no_token(self):
         with mock.patch("tray_app.server.platform_id", return_value="windows"):
             cmd = server.build_command("100.64.0.1", 8082)
-            self.assertEqual(cmd, ["uvx", "--python", "3.14", "windows-mcp", "serve",
+            self.assertEqual(cmd, ["uvx", "--python", "3.14", "windows-mcp@0.9.1", "serve",
                                    "--transport", "streamable-http",
                                    "--host", "100.64.0.1", "--port", "8082"])
             self.assertNotIn("--auth-key", cmd)
             env = server.build_env("SECRET-TOKEN")
             self.assertEqual(env["WINDOWS_MCP_AUTH_KEY"], "SECRET-TOKEN")
             self.assertNotIn("SECRET-TOKEN", " ".join(cmd))
+
+    def test_windows_package_pinned_macos_unpinned(self):
+        # v1.3.5: windows-mcp pinned so uvx reuses its cached
+        # environment; macos-mcp deliberately unchanged.
+        self.assertEqual(server.WINDOWS_MCP_PACKAGE, "windows-mcp@0.9.1")
+        with mock.patch("tray_app.server.platform_id", return_value="windows"):
+            self.assertEqual(server.server_package(), "windows-mcp@0.9.1")
+        with mock.patch("tray_app.server.platform_id", return_value="macos"):
+            self.assertEqual(server.server_package(), "macos-mcp")
 
     def test_macos_command_has_no_token(self):
         with mock.patch("tray_app.server.platform_id", return_value="macos"):
@@ -1857,7 +1866,7 @@ class TestSettingsVersion(unittest.TestCase):
 
     def test_version_is_1_3_0(self):
         from tray_app import __version__
-        self.assertEqual(__version__, "1.3.4")
+        self.assertEqual(__version__, "1.3.5")
 
     def test_version_label_in_settings_dialog(self):
         import tkinter as tk

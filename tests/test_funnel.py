@@ -697,7 +697,7 @@ class TestFunnelSettingsSection(unittest.TestCase):
             for text in labels[funnel_at:]:
                 # The autostart note and version label follow all
                 # module sections; they are not Funnel section text.
-                if text.startswith("Autostart starts") or " 1.3.4" in text:
+                if text.startswith("Autostart starts") or " 1.3.5" in text:
                     break
                 section.append(text)
             for text in section:

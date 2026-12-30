@@ -79,11 +79,11 @@ running with its off-switch gone.
 
 | Module | Server | Launch command (token via env var, see below) |
 |---|---|---|
-| Platform (Windows) | Windows-MCP (CursorTouch) | `uvx --python 3.14 windows-mcp serve --transport streamable-http --host <PC Tailscale IP> --port 8082` |
+| Platform (Windows) | Windows-MCP (CursorTouch) | `uvx --python 3.14 windows-mcp@0.9.1 serve --transport streamable-http --host <PC Tailscale IP> --port 8082` |
 | Platform (macOS) | macOS-MCP (CursorTouch, `MacOS-MCP`) | `uvx macos-mcp serve --transport streamable-http --host <Mac Tailscale IP> --port 8082` |
 | Ableton MCP | mcp-server-ableton-live 1.8.1 via mcp-proxy | `mcp-proxy --transport streamablehttp --port 8083 --host <Tailscale IP> -- uvx mcp-server-ableton-live@1.8.1` |
 | Resona MCP (macOS only) | `resona-lab mcp` 1.0.2 via mcp-proxy | `mcp-proxy --transport streamablehttp --port 8084 --host <Tailscale IP> -- /Applications/ResonaLab.app/Contents/MacOS/resona-lab mcp` |
-| Windows-MCP Funnel (Windows only) | second Windows-MCP behind sigbit/mcp-auth-proxy, published by Tailscale Funnel | backend `uvx --python 3.14 windows-mcp serve --transport streamable-http --host 127.0.0.1 --port 8086`; proxy `mcp-auth-proxy.exe http://127.0.0.1:8086` (all settings via env vars) |
+| Windows-MCP Funnel (Windows only) | second Windows-MCP behind sigbit/mcp-auth-proxy, published by Tailscale Funnel | backend `uvx --python 3.14 windows-mcp@0.9.1 serve --transport streamable-http --host 127.0.0.1 --port 8086`; proxy `mcp-auth-proxy.exe http://127.0.0.1:8086` (all settings via env vars) |
 
 - Windows host default is `127.0.0.1` (local only), port `8082`. To
   reach the PC remotely, change Host in Settings to the PC's
@@ -129,6 +129,15 @@ running with its off-switch gone.
   (commit 294555ca), MacOS-MCP README (commit 43af521b).
 
 ## Windows-MCP Funnel (Windows only, v1.3.0; capture fix v1.3.1)
+
+v1.3.5 pins the Windows-MCP package: both Windows instances (the
+platform server and the Funnel backend) launch
+`windows-mcp@0.9.1` instead of unpinned `windows-mcp`, so `uvx`
+reuses its cached environment on Start instead of re-resolving the
+newest release and rebuilding ("Installed 83 packages") every
+time, and an upstream release cannot change behaviour silently.
+Upgrading is an explicit edit of `WINDOWS_MCP_PACKAGE` in
+`tray_app/server.py`. macOS-MCP stays unpinned.
 
 v1.3.4 fixes probe log spam: the background endpoint-state probe
 is a plain TCP connect instead of an unauthenticated HTTP request
